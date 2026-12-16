@@ -1,0 +1,22 @@
+{
+  "name": "iai-security-audit",
+  "version": "1.0.0",
+  "description": "Multi-Agent AI System for Automated Cloud Architecture & Infrastructure-as-Code (IaC) Security Auditing",
+  "private": true,
+  "scripts": {
+    "dev": "streamlit run app.py",
+    "build": "echo 'Streamlit app - use npm run dev to start'",
+    "test": "python -m pytest test_app.py -v",
+    "lint": "echo 'No linting configured for Streamlit app'"
+  },
+  "keywords": [
+    "security",
+    "audit",
+    "terraform",
+    "cloudformation",
+    "kubernetes",
+    "ai-audit"
+  ],
+  "author": "",
+  "license": "MIT"
+}
