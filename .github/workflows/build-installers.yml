@@ -6,7 +6,7 @@ on:
       target:
         description: 'Target platform (all, android, ios, windows, linux)'
         required: false
-        default: 'all'
+        default: ''
   push:
     tags:
       - 'v*'
