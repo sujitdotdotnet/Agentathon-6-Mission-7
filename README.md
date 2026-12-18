@@ -25,7 +25,7 @@ Instead of manual security reviews taking hours, upload your IaC code and receiv
 - **6 Security Domains**: Secrets, IAM, Network, Compliance, Encryption, Misconfiguration
 - **Compliance Mapping**: CIS AWS/Azure/GCP benchmarks, NIST 800-53
 - **Export Ready**: Download full Markdown security reports
-- **Streamlit Cloud Ready**: One-click deploy with secrets configuration
+- **Vercel Ready**: Zero-config FastAPI ASGI entrypoint (`app.py`) with interactive web UI
 
 ---
 
@@ -85,25 +85,19 @@ cp .env.example .env
 pip install -r requirements.txt
 
 # 4. Run the app
-streamlit run app.py
+uvicorn app:app --reload
 ```
 
-### Streamlit Cloud Deployment
+### Vercel Deployment
 
-```bash
-# 1. Push to GitHub
-git add .
-git commit -m "Initial commit"
-git push origin main
+This repository exports a top-level FastAPI `app` instance in `app.py`, which Vercel's Python runtime detects automatically without needing a custom `vercel.json`:
 
-# 2. Deploy via Streamlit Cloud
-# - Go to https://share.streamlit.io/
-# - Connect your GitHub repository
-# - Add secrets in Settings → Secrets:
-#   OPENAI_API_KEY = "your-openrouter-key"
-#   OPENAI_BASE_URL = "https://openrouter.ai/api/v1"
-#   MODEL_NAME = "openrouter/free"
-```
+1. Push the repository to GitHub and import it in [Vercel](https://vercel.com/).
+2. In **Project Settings → Environment Variables**, configure (optional — runs in Demo Mode if omitted):
+   - `OPENAI_API_KEY`: Your OpenRouter or OpenAI API key
+   - `OPENAI_BASE_URL`: `https://openrouter.ai/api/v1` (or omit for OpenAI)
+   - `MODEL_NAME`: `openrouter/free` (default)
+3. Deploy — Vercel installs `requirements.txt` and serves `app.py` via ASGI.
 
 ---
 
@@ -120,7 +114,8 @@ git push origin main
 
 | Component | Technology |
 |-----------|------------|
-| Frontend | Streamlit 1.40+ |
+| Web Framework & UI | FastAPI 0.115+ & HTML/CSS/JS (`ui.py`) |
+| ASGI Server | Uvicorn 0.30+ |
 | Backend | Python 3.10+ |
 | LLM API | OpenRouter / OpenAI |
 | Models | openrouter/free (default) |
@@ -134,16 +129,16 @@ git push origin main
 
 ```
 iai-security-audit/
-├── app.py                      # Main Streamlit application
+├── app.py                      # Main FastAPI application (Vercel entrypoint)
+├── ui.py                       # Self-contained HTML/CSS/JS frontend
 ├── requirements.txt            # Python dependencies
-├── .env.example               # Environment variables template
-├── .streamlit/
-│   └── secrets.toml.template  # Streamlit Cloud secrets template
-├── .gitignore                 # Git ignore rules
-├── README.md                  # This file
+├── test_app.py                 # Unit & API endpoint tests
+├── .env.example                # Environment variables template
+├── .gitignore                  # Git ignore rules
+├── README.md                   # This file
 └── .github/
     └── workflows/
-        └── deploy.yml         # Optional CI/CD workflow
+        └── deploy.yml          # Optional CI/CD workflow
 ```
 
 ---
@@ -199,8 +194,8 @@ Workers Completed:
 - [x] ✅ Code complete
 - [x] ✅ Local testing
 - [ ] Push to GitHub
-- [ ] Configure secrets.toml
-- [ ] Deploy to Streamlit Cloud
+- [ ] Configure Vercel Environment Variables (`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `MODEL_NAME`)
+- [ ] Deploy to Vercel
 
 ---
 

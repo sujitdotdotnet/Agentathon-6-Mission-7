@@ -1,31 +1,23 @@
 import os
 import re
 import json
+import time
 from datetime import datetime
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
-import asyncio
 
-import streamlit as st
 from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse, Response
 from openai import OpenAI
-from pydantic import BaseModel, Field
-from tenacity import retry, stop_after_attempt, wait_exponential
+from pydantic import BaseModel
+
+from ui import INDEX_HTML
 
 # Load environment
 load_dotenv()
-
-# ============================================================================
-# Page Configuration
-# ============================================================================
-st.set_page_config(
-    page_title="IaC Security Audit Pipeline",
-    page_icon="🔐",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
 
 # ============================================================================
 # Constants & Configuration
@@ -47,6 +39,37 @@ COLORS = {
     "text_primary": "#F1F5F9",
     "text_secondary": "#94A3B8",
 }
+
+
+def _enum_str(value: str | Enum) -> str:
+    """Normalize Enum or string values to plain strings."""
+    return value.value if isinstance(value, Enum) else str(value)
+
+
+def _get_api_key() -> str:
+    """Read current API key from environment with module constant fallback."""
+    env_val = os.getenv("OPENAI_API_KEY")
+    return env_val if env_val is not None else API_KEY
+
+
+def _get_base_url() -> str:
+    """Read current base URL from environment with module constant fallback."""
+    return os.getenv("OPENAI_BASE_URL", BASE_URL)
+
+
+def _get_model_name(provider: Optional[str] = None) -> str:
+    """Resolve model name for the selected provider."""
+    configured = os.getenv("MODEL_NAME", MODEL_NAME)
+    if provider == "openai" and configured.startswith("openrouter/"):
+        return os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+    return configured
+
+
+def is_live_mode() -> bool:
+    """Return True when a non-placeholder API key is configured."""
+    key = _get_api_key().strip()
+    return bool(key) and not key.startswith("your-")
+
 
 # ============================================================================
 # Enums & Data Models
@@ -87,8 +110,8 @@ class AuditFinding:
 
     def to_dict(self) -> Dict:
         return {
-            "domain": self.domain,
-            "severity": self.severity,
+            "domain": _enum_str(self.domain),
+            "severity": _enum_str(self.severity).lower(),
             "title": self.title,
             "description": self.description,
             "line_number": self.line_number,
@@ -105,6 +128,14 @@ class WorkerResult:
     status: str
     execution_time: float = 0.0
 
+    def to_dict(self) -> Dict:
+        return {
+            "worker_name": self.worker_name,
+            "findings": [f.to_dict() for f in self.findings],
+            "status": self.status,
+            "execution_time": round(self.execution_time, 3),
+        }
+
 
 @dataclass
 class BuildArtifact:
@@ -114,51 +145,64 @@ class BuildArtifact:
     download_url: str
     created_at: str
 
+    def to_dict(self) -> Dict:
+        return {
+            "build_number": self.build_number,
+            "name": self.name,
+            "file_name": self.file_name,
+            "download_url": self.download_url,
+            "created_at": self.created_at,
+        }
+
+
+class AuditRequest(BaseModel):
+    code: str
+    provider: Optional[str] = None
+
 
 def get_build_artifacts() -> List[BuildArtifact]:
-    "Simulate fetching build artifacts from CI/CD (e.g., GitHub Actions)."
+    """Simulate fetching build artifacts from CI/CD (e.g., GitHub Actions)."""
     return [
         BuildArtifact(
             build_number=15,
             name="Windows Installers",
             file_name="Automated-Cloud-Architecture-Setup.exe",
-            download_url=f"build_15_Automated-Cloud-Architecture-Setup.exe",
-            created_at="2024-01-15 10:30:00"
+            download_url="build_15_Automated-Cloud-Architecture-Setup.exe",
+            created_at="2024-01-15 10:30:00",
         ),
         BuildArtifact(
             build_number=15,
             name="Windows Installers",
             file_name="Automated-Cloud-Architecture-Setup.msi",
-            download_url=f"build_15_Automated-Cloud-Architecture-Setup.msi",
-            created_at="2024-01-15 10:30:00"
+            download_url="build_15_Automated-Cloud-Architecture-Setup.msi",
+            created_at="2024-01-15 10:30:00",
         ),
         BuildArtifact(
             build_number=14,
             name="Linux DEB & AppImage",
             file_name="automated-cloud-architecture_1.0.0_amd64.deb",
-            download_url=f"build_14_automated-cloud-architecture_1.0.0_amd64.deb",
-            created_at="2024-01-14 14:22:00"
+            download_url="build_14_automated-cloud-architecture_1.0.0_amd64.deb",
+            created_at="2024-01-14 14:22:00",
         ),
         BuildArtifact(
             build_number=14,
             name="Linux DEB & AppImage",
             file_name="Automated-Cloud-Architecture-1.0.0.AppImage",
-            download_url=f"build_14_Automated-Cloud-Architecture-1.0.0.AppImage",
-            created_at="2024-01-14 14:22:00"
+            download_url="build_14_Automated-Cloud-Architecture-1.0.0.AppImage",
+            created_at="2024-01-14 14:22:00",
         ),
         BuildArtifact(
             build_number=13,
             name="macOS DMG",
             file_name="Automated-Cloud-Architecture-1.0.0.dmg",
-            download_url=f"build_13_Automated-Cloud-Architecture-1.0.0.dmg",
-            created_at="2024-01-13 09:15:00"
+            download_url="build_13_Automated-Cloud-Architecture-1.0.0.dmg",
+            created_at="2024-01-13 09:15:00",
         ),
     ]
 
 
 def get_artifact_data(artifact: BuildArtifact) -> bytes:
-    "Generate mock binary data for download simulation."
-    # In a real app, this would fetch actual binary content from storage/CDN
+    """Generate mock binary data for download simulation."""
     mock_content = f"""Build #{artifact.build_number} Artifact
 Name: {artifact.file_name}
 Platform: {artifact.name}
@@ -168,15 +212,15 @@ Status: SUCCESS
 This is a simulated build artifact download.
 In production, this would contain the actual binary package.
 """
-    return mock_content.encode('utf-8')
+    return mock_content.encode("utf-8")
 
 
 # ============================================================================
 # IaC Router - Format Detection
 # ============================================================================
 class IaCRouter:
-    "Router Agent that classifies IaC code format and routes to specialized workers."
-    
+    """Router Agent that classifies IaC code format and routes to specialized workers."""
+
     SYSTEM_PROMPT = """You are an IaC Format Router Agent. Your job is to analyze the provided code and determine its format:
     - Terraform (.tf files): Resource blocks with HCL syntax, providers, resources
     - CloudFormation (.yaml/.json): AWSTemplateFormatVersion, Resources, Mappings sections
@@ -190,7 +234,7 @@ class IaCRouter:
         self.client = client
 
     def detect_format(self, code: str) -> tuple[IaCIFormat, float]:
-        "Detect IaC format using pattern matching and LLM validation."
+        """Detect IaC format using pattern matching."""
         terraform_patterns = [
             r'resource\s+"?\w+"?\s+"?\w+"?',
             r'provider\s+"?\w+"?',
@@ -198,7 +242,7 @@ class IaCRouter:
             r'variable\s+"?\w+"?',
             r'\$\{[^}]+\}',
         ]
-        
+
         cf_patterns = [
             r'AWSTemplateFormatVersion',
             r'Mappings:',
@@ -206,9 +250,9 @@ class IaCRouter:
             r'Outputs:',
             r'AWS::\w+::',
         ]
-        
+
         k8s_patterns = [
-            r'apiVersion:\s+k8s\.io|apps/v1|batch/v1',
+            r'apiVersion:\s+(?:v\d+|k8s\.io|apps/v1|batch/v1)',
             r'kind:\s+',
             r'metadata:',
             r'spec:',
@@ -233,10 +277,9 @@ class IaCRouter:
             if re.search(pattern, code, re.IGNORECASE):
                 scores[IaCIFormat.KUBERNETES] += 1
 
-        # Check for unmatched code (all scores zero)
         if all(score == 0 for score in scores.values()):
             return IaCIFormat.GENERAL, 0.5
-        
+
         best_format = max(scores, key=scores.get)
         confidence = scores[best_format] / max(scores.values())
 
@@ -250,18 +293,23 @@ class IaCRouter:
 # Security Workers - Parallel Analysis Agents
 # ============================================================================
 class SecurityWorker:
-    "Specialized worker agents for parallel security analysis."
-    
+    """Specialized worker agents for parallel security analysis."""
+
     def __init__(self, name: str, system_prompt: str, domain: str):
         self.name = name
         self.system_prompt = system_prompt
         self.domain = domain
 
-    def analyze(self, client: OpenAI, code: str) -> AuditFinding | List[AuditFinding]:
-        "Analyze code for security issues."
+    def analyze(
+        self,
+        client: OpenAI,
+        code: str,
+        model_name: Optional[str] = None,
+    ) -> AuditFinding | List[AuditFinding]:
+        """Analyze code for security issues."""
         try:
             response = client.chat.completions.create(
-                model=MODEL_NAME,
+                model=model_name or _get_model_name(),
                 messages=[
                     {"role": "system", "content": self.system_prompt},
                     {"role": "user", "content": f"Code to analyze:\n\n```\n{code[:10000]}```"},
@@ -269,57 +317,66 @@ class SecurityWorker:
                 temperature=0.1,
                 max_tokens=2000,
             )
-            
+
             content = response.choices[0].message.content or ""
             return self._parse_findings(content)
         except Exception as e:
             return AuditFinding(
-                domain=self.domain,
+                domain=_enum_str(self.domain),
                 severity="low",
                 title=f"Analysis Error: {self.name}",
                 description=str(e),
             )
 
     def _parse_findings(self, content: str) -> List[AuditFinding]:
-        "Parse LLM output into structured findings."
-        findings = []
-        
-        # Try to parse JSON output first
+        """Parse LLM output into structured findings."""
+        findings: List[AuditFinding] = []
+        default_domain = _enum_str(self.domain)
+
         json_match = re.search(r'\[[\s\S]*\]', content)
         if json_match:
             try:
                 data = json.loads(json_match.group(0))
                 for item in data if isinstance(data, list) else [data]:
-                    findings.append(AuditFinding(
-                        domain=item.get("domain", self.domain),
-                        severity=item.get("severity", "medium"),
-                        title=item.get("title", "Finding"),
-                        description=item.get("description", ""),
-                        line_number=item.get("line_number"),
-                        code_snippet=item.get("code_snippet"),
-                        remediation=item.get("remediation"),
-                        cis_reference=item.get("cis_reference"),
-                    ))
+                    findings.append(
+                        AuditFinding(
+                            domain=_enum_str(item.get("domain", default_domain)),
+                            severity=str(item.get("severity", "medium")).lower(),
+                            title=item.get("title", "Finding"),
+                            description=item.get("description", ""),
+                            line_number=item.get("line_number"),
+                            code_snippet=item.get("code_snippet"),
+                            remediation=item.get("remediation"),
+                            cis_reference=item.get("cis_reference"),
+                        )
+                    )
                 return findings
             except json.JSONDecodeError:
                 pass
 
-        # Fallback: parse markdown findings
-        for match in re.finditer(r'([**]*)(Critical|High|Medium|Low)[**]*[:\s]+(.+?)(?:\n|$)', content, re.IGNORECASE):
-            findings.append(AuditFinding(
-                domain=self.domain,
-                severity=match.group(2).lower(),
-                title=f"Issue in {self.domain}",
-                description=match.group(3).strip()[:500],
-            ))
+        for match in re.finditer(
+            r'([**]*)(Critical|High|Medium|Low)[**]*[:\s]+(.+?)(?:\n|$)',
+            content,
+            re.IGNORECASE,
+        ):
+            findings.append(
+                AuditFinding(
+                    domain=default_domain,
+                    severity=match.group(2).lower(),
+                    title=f"Issue in {default_domain}",
+                    description=match.group(3).strip()[:500],
+                )
+            )
 
         if not findings:
-            findings.append(AuditFinding(
-                domain=self.domain,
-                severity="low",
-                title=f"{self.domain.title()} Review",
-                description="No critical issues found in this domain.",
-            ))
+            findings.append(
+                AuditFinding(
+                    domain=default_domain,
+                    severity="low",
+                    title=f"{default_domain.title()} Review",
+                    description="No critical issues found in this domain.",
+                )
+            )
 
         return findings
 
@@ -334,7 +391,7 @@ WORKERS = {
             """You are a Terraform Security Specialist focusing on secrets detection.
         Look for hardcoded credentials, API keys, passwords, tokens in the Terraform code.
         Search for: aws_access_key, aws_secret_key, private_key, password, token, api_key, secret, key
-        
+
         Return findings as JSON array: [{"severity": "high|critical|medium", "title": "...", "description": "...", "line_number": N, "remediation": "..."}]""",
             SecurityDomain.SECRETS,
         ),
@@ -346,7 +403,7 @@ WORKERS = {
         - Full administrative access ( AdministratorAccess, poweruser )
         - Resource-level permissions set to "*"
         - Inline policies with excessive permissions
-        
+
         Return findings as JSON array with severity, title, description, line_number, and remediation.""",
             SecurityDomain.IAM,
         ),
@@ -358,7 +415,7 @@ WORKERS = {
         - Unrestricted egress rules
         - Insecure CIDR blocks
         - Publicly exposed resources
-        
+
         Return findings as JSON array.""",
             SecurityDomain.NETWORK,
         ),
@@ -371,7 +428,7 @@ WORKERS = {
         - CloudTrail logging
         - RDS encryption
         - IAM password policy
-        
+
         Return findings with CIS benchmark references like "CIS 2.1.1", "CIS 1.5", etc.""",
             SecurityDomain.COMPLIANCE,
         ),
@@ -384,7 +441,7 @@ WORKERS = {
         - EBS volumes with encryption
         - KMS keys properly configured
         - TLS settings for load balancers
-        
+
         Return findings as JSON array.""",
             SecurityDomain.ENCRYPTION,
         ),
@@ -397,7 +454,7 @@ WORKERS = {
         - Disabled logging/monitoring
         - Missing tags/labels
         - Insecure default values
-        
+
         Return findings as JSON array with severity, title, and line_number.""",
             SecurityDomain.MISCONFIG,
         ),
@@ -441,10 +498,10 @@ WORKERS = {
             """You are a Kubernetes Security Specialist detecting secrets and sensitive data.
         Look for:
         - Hardcoded secrets in ConfigMaps/Deployments
-        - Base64 encoded credentials (d decode them)
+        - Base64 encoded credentials (decode them)
         - Service account tokens exposed
         - Docker registry credentials in plain text
-        
+
         Check all YAML documents in the file.""",
             SecurityDomain.SECRETS,
         ),
@@ -453,10 +510,10 @@ WORKERS = {
             """You are a Kubernetes RBAC Security Specialist.
         Analyze RoleBindings, ClusterRoles, ServiceAccounts for:
         - Cluster-admin assignments
-        - Wildfire permissions (verbs: ["*"])
+        - Wildcard permissions (verbs: ["*"])
         - ServiceAccount default token exposures
         - Excessive namespace access
-        
+
         Return structured findings.""",
             SecurityDomain.IAM,
         ),
@@ -468,7 +525,7 @@ WORKERS = {
         - Open ingress to world (0.0.0.0/0)
         - Missing network policies
         - Exposed ports (22, 80, 443, 3306)
-        
+
         Return findings with Kubernetes-specific guidance.""",
             SecurityDomain.NETWORK,
         ),
@@ -481,7 +538,7 @@ WORKERS = {
         - Read-only root filesystem
         - Running as root
         - Dangerous capabilities (SYS_ADMIN, NET_ADMIN)
-        
+
         Follow Kubernetes Pod Security Standards (PSS).""",
             SecurityDomain.COMPLIANCE,
         ),
@@ -495,7 +552,7 @@ WORKERS = {
         - SQL injection patterns
         - Command injection patterns
         - Weak cryptographic functions
-        
+
         Return findings with general best practices.""",
             SecurityDomain.MISCONFIG,
         ),
@@ -507,8 +564,8 @@ WORKERS = {
 # Supervisor Agent - Aggregation & Report Generation
 # ============================================================================
 class SupervisorAgent:
-    "Supervisor that aggregates worker findings and generates comprehensive reports."
-    
+    """Supervisor that aggregates worker findings and generates comprehensive reports."""
+
     SYSTEM_PROMPT = """You are a Senior Security Architect Supervisor. Your job is to:
     1. Aggregate findings from multiple security worker agents
     2. Prioritize and deduplicate findings
@@ -528,38 +585,59 @@ class SupervisorAgent:
     def __init__(self, client: OpenAI):
         self.client = client
 
-    def generate_report(self, code: str, format: IaCIFormat, results: List[WorkerResult]) -> str:
-        "Generate comprehensive audit report."
-        all_findings = []
+    def generate_report(
+        self,
+        code: str,
+        format: IaCIFormat,
+        results: List[WorkerResult],
+        model_name: Optional[str] = None,
+    ) -> str:
+        """Generate comprehensive audit report."""
+        all_findings: List[AuditFinding] = []
         for result in results:
-            all_findings.extend(result.findings if isinstance(result.findings, list) else [result.findings])
+            all_findings.extend(
+                result.findings if isinstance(result.findings, list) else [result.findings]
+            )
 
         summary = self._create_summary(all_findings)
         formatted_findings = [f.to_dict() for f in all_findings]
 
         try:
             response = self.client.chat.completions.create(
-                model=MODEL_NAME,
+                model=model_name or _get_model_name(),
                 messages=[
                     {"role": "system", "content": self.SYSTEM_PROMPT},
-                    {"role": "user", "content": f"Format: {format.value}\n    Total Findings: {len(all_findings)}\n    Summary: {json.dumps(summary, indent=2)}\n\n    All Findings: {json.dumps(formatted_findings, indent=2)}\n\n    Code Analyzed: {code[:15000]}\""},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Format: {format.value}\n"
+                            f"Total Findings: {len(all_findings)}\n"
+                            f"Summary: {json.dumps(summary, indent=2)}\n\n"
+                            f"All Findings: {json.dumps(formatted_findings, indent=2)}\n\n"
+                            f"Code Analyzed: {code[:15000]}"
+                        ),
+                    },
                 ],
                 temperature=0.2,
                 max_tokens=4000,
             )
-            return response.choices[0].message.content or self._generate_simple_report(all_findings, format)
+            return response.choices[0].message.content or self._generate_simple_report(
+                all_findings, format
+            )
         except Exception:
             return self._generate_simple_report(all_findings, format)
 
     def _create_summary(self, findings: List[AuditFinding]) -> Dict:
-        "Create severity and domain summary."
-        severity_counts = {s: 0 for s in Severity}
-        domain_counts = {}
+        """Create severity and domain summary."""
+        severity_counts = {s.value: 0 for s in Severity}
+        domain_counts: Dict[str, int] = {}
 
         for f in findings:
-            if f.severity in severity_counts:
-                severity_counts[f.severity] += 1
-            domain_counts[f.domain] = domain_counts.get(f.domain, 0) + 1
+            sev = _enum_str(f.severity).lower()
+            dom = _enum_str(f.domain)
+            if sev in severity_counts:
+                severity_counts[sev] += 1
+            domain_counts[dom] = domain_counts.get(dom, 0) + 1
 
         return {
             "severity_counts": severity_counts,
@@ -568,11 +646,12 @@ class SupervisorAgent:
         }
 
     def _generate_simple_report(self, findings: List[AuditFinding], format: IaCIFormat) -> str:
-        "Fallback report generation."
+        """Fallback report generation."""
         severity_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
         for f in findings:
-            if f.severity in severity_counts:
-                severity_counts[f.severity] += 1
+            sev = _enum_str(f.severity).lower()
+            if sev in severity_counts:
+                severity_counts[sev] += 1
 
         report = f"""# 🔐 IaC Security Audit Report
 
@@ -590,12 +669,14 @@ class SupervisorAgent:
 | Low | {severity_counts['low']} |
 """
 
-        for finding in findings[:50]:  # Limit to top 50 findings
+        for finding in findings[:50]:
+            sev_label = _enum_str(finding.severity).upper()
+            domain_label = _enum_str(finding.domain)
             report += f"""
 
-## {finding.severity.upper()}: {finding.title}
+## {sev_label}: {finding.title}
 
-**Domain:** {finding.domain}
+**Domain:** {domain_label}
 
 {finding.description}
 
@@ -610,59 +691,237 @@ class SupervisorAgent:
 
 
 # ============================================================================
-# Main Application
+# Client, Execution & Demo Mode Helpers
 # ============================================================================
-@st.cache_resource
-def get_client() -> OpenAI:
-    "Get or create OpenAI client."
-    if not API_KEY or API_KEY.startswith("your-"):
-        st.warning("⚠️ Configure OPENAI_API_KEY for live analysis. Using demo mode.")
-    return OpenAI(api_key=API_KEY, base_url=BASE_URL if API_KEY and not API_KEY.startswith("your-") else None)
+def get_client(provider: Optional[str] = None) -> OpenAI:
+    """Create an OpenAI-compatible client for the chosen provider."""
+    api_key = _get_api_key()
+    use_default_openai = provider == "openai"
+    base_url = None if use_default_openai else _get_base_url()
+    if not is_live_mode():
+        base_url = None
+    return OpenAI(
+        api_key=api_key or "demo-key",
+        base_url=base_url,
+        timeout=30.0,
+    )
 
 
-def run_parallel_analysis(client: OpenAI, code: str, format: IaCIFormat) -> tuple[List[WorkerResult], str]:
-    "Run parallel security analysis."
-    import time
-    
+def _execute_worker(
+    worker: SecurityWorker,
+    client: OpenAI,
+    code: str,
+    model_name: Optional[str] = None,
+) -> WorkerResult:
+    """Run a single worker and measure its own execution duration."""
+    start_time = time.perf_counter()
+    try:
+        findings = worker.analyze(client, code, model_name=model_name)
+        execution_time = time.perf_counter() - start_time
+        return WorkerResult(
+            worker_name=worker.name,
+            findings=findings if isinstance(findings, list) else [findings],
+            status="completed",
+            execution_time=execution_time,
+        )
+    except Exception as e:
+        execution_time = time.perf_counter() - start_time
+        return WorkerResult(
+            worker_name=worker.name,
+            findings=[
+                AuditFinding(
+                    domain=_enum_str(worker.domain),
+                    severity="low",
+                    title="Analysis Failed",
+                    description=str(e),
+                )
+            ],
+            status="failed",
+            execution_time=execution_time,
+        )
+
+
+def run_parallel_analysis(
+    client: OpenAI,
+    code: str,
+    format: IaCIFormat,
+    model_name: Optional[str] = None,
+) -> tuple[List[WorkerResult], str]:
+    """Run parallel security analysis across specialized workers."""
     workers = WORKERS.get(format, WORKERS[IaCIFormat.GENERAL])
     supervisor = SupervisorAgent(client)
-    
-    results = []
-    
+    results: List[WorkerResult] = []
+
     with ThreadPoolExecutor(max_workers=len(workers)) as executor:
-        futures = {executor.submit(worker.analyze, client, code): worker for worker in workers}
-        
+        futures = [
+            executor.submit(_execute_worker, worker, client, code, model_name)
+            for worker in workers
+        ]
         for future in as_completed(futures):
-            worker = futures[future]
-            start_time = time.time()
-            try:
-                findings = future.result()
-                execution_time = time.time() - start_time
-                results.append(WorkerResult(
-                    worker_name=worker.name,
-                    findings=findings if isinstance(findings, list) else [findings],
-                    status="completed",
-                    execution_time=execution_time,
-                ))
-            except Exception as e:
-                results.append(WorkerResult(
-                    worker_name=worker.name,
-                    findings=[AuditFinding(
-                        domain=worker.domain,
-                        severity="low",
-                        title="Analysis Failed",
-                        description=str(e),
-                    )],
-                    status="failed",
-                    execution_time=0,
-                ))
-    
-    report = supervisor.generate_report(code, format, results)
+            results.append(future.result())
+
+    report = supervisor.generate_report(code, format, results, model_name=model_name)
+    return results, report
+
+
+def _find_line_match(lines: List[str], pattern: str) -> tuple[Optional[int], Optional[str]]:
+    """Return 1-based line number and trimmed snippet for the first regex match."""
+    compiled = re.compile(pattern, re.IGNORECASE)
+    for idx, line in enumerate(lines, start=1):
+        if compiled.search(line):
+            return idx, line.strip()
+    return None, None
+
+
+def run_demo_analysis(code: str, detected_format: IaCIFormat) -> tuple[List[WorkerResult], str]:
+    """Run deterministic pattern-based security checks when OPENAI_API_KEY is not set."""
+    start_time = time.perf_counter()
+    lines = code.splitlines()
+    results: List[WorkerResult] = []
+
+    secret_line, secret_snippet = _find_line_match(
+        lines,
+        r'(access_key|secret_key|password|api_key|api_token|private_key|token)\s*[:=]\s*["\'][^"\']+["\']',
+    )
+    if secret_line is not None:
+        results.append(
+            WorkerResult(
+                worker_name="Demo Mode - Secrets Scanner",
+                findings=[
+                    AuditFinding(
+                        domain=SecurityDomain.SECRETS.value,
+                        severity=Severity.CRITICAL.value,
+                        title="Hardcoded Credential or Secret Detected",
+                        description="Demo mode detected a plaintext credential, password, or token assignment in the configuration.",
+                        line_number=secret_line,
+                        code_snippet=secret_snippet,
+                        remediation="Move secrets to environment variables, AWS Secrets Manager, or a dedicated vault.",
+                        cis_reference="CWE-798 / CIS 2.1",
+                    )
+                ],
+                status="demo",
+                execution_time=time.perf_counter() - start_time,
+            )
+        )
+
+    iam_line, iam_snippet = _find_line_match(
+        lines,
+        r'(Action\s*[:=]\s*["\']\*["\']|AdministratorAccess|verbs:\s*\[\s*["\']\*["\']\s*\]|cluster-admin)',
+    )
+    if iam_line is not None:
+        results.append(
+            WorkerResult(
+                worker_name="Demo Mode - IAM Analyzer",
+                findings=[
+                    AuditFinding(
+                        domain=SecurityDomain.IAM.value,
+                        severity=Severity.HIGH.value,
+                        title="Overly Permissive Wildcard or Admin Privilege",
+                        description="Demo mode detected wildcard actions or administrative privileges violating least-privilege principles.",
+                        line_number=iam_line,
+                        code_snippet=iam_snippet,
+                        remediation="Scope IAM actions and resources explicitly to only the minimum permissions required.",
+                        cis_reference="CIS AWS 1.16 / NIST AC-2",
+                    )
+                ],
+                status="demo",
+                execution_time=time.perf_counter() - start_time,
+            )
+        )
+
+    net_line, net_snippet = _find_line_match(lines, r'0\.0\.0\.0/0')
+    if net_line is not None:
+        results.append(
+            WorkerResult(
+                worker_name="Demo Mode - Network Security",
+                findings=[
+                    AuditFinding(
+                        domain=SecurityDomain.NETWORK.value,
+                        severity=Severity.HIGH.value,
+                        title="Unrestricted Public Ingress (0.0.0.0/0)",
+                        description="Demo mode detected an ingress rule allowing unrestricted traffic from the entire internet.",
+                        line_number=net_line,
+                        code_snippet=net_snippet,
+                        remediation="Restrict CIDR blocks to trusted corporate IP ranges or private VPC subnets.",
+                        cis_reference="CIS AWS 5.2 / NIST SC-7",
+                    )
+                ],
+                status="demo",
+                execution_time=time.perf_counter() - start_time,
+            )
+        )
+
+    priv_line, priv_snippet = _find_line_match(
+        lines,
+        r'(privileged\s*:\s*true|encrypted\s*[:=]\s*false|aws_s3_bucket)',
+    )
+    if priv_line is not None:
+        is_priv = bool(priv_snippet and "privileged" in priv_snippet.lower())
+        results.append(
+            WorkerResult(
+                worker_name="Demo Mode - Compliance & Encryption",
+                findings=[
+                    AuditFinding(
+                        domain=(
+                            SecurityDomain.COMPLIANCE.value
+                            if is_priv
+                            else SecurityDomain.ENCRYPTION.value
+                        ),
+                        severity=Severity.HIGH.value if is_priv else Severity.MEDIUM.value,
+                        title=(
+                            "Privileged Container Configuration"
+                            if is_priv
+                            else "Verify Server-Side Encryption & Public Access Controls"
+                        ),
+                        description=(
+                            "Demo mode detected a container running with privileged: true."
+                            if is_priv
+                            else "Demo mode flagged storage/encryption resource for explicit encryption-at-rest verification."
+                        ),
+                        line_number=priv_line,
+                        code_snippet=priv_snippet,
+                        remediation=(
+                            "Set privileged: false and drop unnecessary Linux capabilities."
+                            if is_priv
+                            else "Enable server-side encryption (AES256 or KMS) and block public access."
+                        ),
+                        cis_reference="CIS K8s 5.2.1" if is_priv else "CIS AWS 2.1.1",
+                    )
+                ],
+                status="demo",
+                execution_time=time.perf_counter() - start_time,
+            )
+        )
+
+    if not results:
+        results.append(
+            WorkerResult(
+                worker_name="Demo Mode - General Review",
+                findings=[
+                    AuditFinding(
+                        domain=SecurityDomain.MISCONFIG.value,
+                        severity=Severity.LOW.value,
+                        title="No Common Insecure Patterns Matched (Demo Mode)",
+                        description="Configure OPENAI_API_KEY in Vercel environment variables for full multi-agent LLM security analysis.",
+                        remediation="Add OPENAI_API_KEY to enable live AI workers.",
+                    )
+                ],
+                status="demo",
+                execution_time=time.perf_counter() - start_time,
+            )
+        )
+
+    all_findings = [f for r in results for f in r.findings]
+    supervisor = SupervisorAgent(get_client())
+    report = (
+        "> **Demo Mode:** Configure `OPENAI_API_KEY` for live multi-agent AI analysis.\n\n"
+        + supervisor._generate_simple_report(all_findings, detected_format)
+    )
     return results, report
 
 
 def render_severity_badge(severity: str) -> str:
-    "Render severity badge CSS."
+    """Render severity badge CSS."""
     colors = {
         "critical": "#EF4444",
         "high": "#F97316",
@@ -676,255 +935,108 @@ def render_severity_badge(severity: str) -> str:
     """
 
 
-def main():
-    "Main application."
-    st.markdown("""
-    <style>
-    .stApp {
-        background-color: #0F172A;
-        color: #F1F5F9;
-    }
-    .css1d391kg {
-        background-color: #1E293B;
-    }
-    .stMarkdown {
-        color: #F1F5F9;
-    }
-    h1, h2, h3 {
-        color: #F1F5F9;
-    }
-    </style>
-    """, unsafe_allow_html=True)
+# ============================================================================
+# FastAPI Application (Vercel Python Entrypoint)
+# ============================================================================
+app = FastAPI(
+    title="IaC Security Audit Pipeline",
+    description="Multi-Agent AI Security Analysis for Terraform, CloudFormation, and Kubernetes",
+    version="1.0.0",
+)
 
-    st.title("🔐 IaC Security Audit Pipeline")
-    st.markdown("<p style='color: #94A3B8'>Multi-Agent AI Security Analysis for Terraform, CloudFormation, and Kubernetes</p>", unsafe_allow_html=True)
 
-    # Initialize session state
-    if "analysis_results" not in st.session_state:
-        st.session_state.analysis_results = None
-    if "report" not in st.session_state:
-        st.session_state.report = None
-    if "analysis_status" not in st.session_state:
-        st.session_state.analysis_status = "idle"
-    if "detected_format" not in st.session_state:
-        st.session_state.detected_format = None
-    if "confidence" not in st.session_state:
-        st.session_state.confidence = None
+@app.get("/", response_class=HTMLResponse)
+def read_index() -> HTMLResponse:
+    """Serve the interactive web UI."""
+    return HTMLResponse(content=INDEX_HTML)
 
-    # Input section
-    col1, col2 = st.columns([2, 1])
-    
-    with col1:
-        st.subheader("📁 Upload IaC Code")
-        uploaded_file = st.file_uploader(
-            "Upload Terraform (.tf), CloudFormation (.yaml/.json), or Kubernetes (.yaml) files",
-            type=["tf", "yaml", "yml", "json"],
-            accept_multiple_files=True,
-            help="Or paste code below"
+
+@app.get("/api/health")
+def health_check() -> Dict:
+    """Report server readiness and whether live AI or demo mode is active."""
+    base_url = _get_base_url().lower()
+    default_provider = "openrouter" if "openrouter" in base_url else "openai"
+    return {
+        "status": "ok",
+        "mode": "live" if is_live_mode() else "demo",
+        "default_provider": default_provider,
+        "model": _get_model_name(default_provider),
+    }
+
+
+@app.post("/api/audit")
+def run_audit(request: AuditRequest) -> Dict:
+    """Classify IaC code and run security audit workers."""
+    code = request.code or ""
+    if not code.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload a file or paste code to analyze.",
         )
-        
-        code_input = st.text_area(
-            "Or paste code directly:",
-            height=200,
-            placeholder="resource \"aws_s3_bucket\" \"example\" {...}",
+
+    provider = request.provider if request.provider in ("openrouter", "openai") else None
+    client = get_client(provider=provider)
+    router = IaCRouter(client)
+    detected_format, confidence = router.detect_format(code)
+
+    if is_live_mode():
+        mode = "live"
+        results, report = run_parallel_analysis(
+            client,
+            code,
+            detected_format,
+            model_name=_get_model_name(provider),
         )
-    
-    with col2:
-        st.subheader("⚙️ Configuration")
-        use_openrouter = st.radio(
-            "Model Provider",
-            ["OpenRouter (Free)", "OpenAI"],
-            index=0 if "openrouter" in BASE_URL.lower() else 1,
-            disabled=not API_KEY or API_KEY.startswith("your-")
-        )
-        
-        if st.button("🔍 Start Security Audit", type="primary", use_container_width=True):
-            if not uploaded_file and not code_input.strip():
-                st.error("Please upload a file or paste code to analyze.")
-                return
-            
-            # Read code from files
-            combined_code = code_input
-            if uploaded_file:
-                for file in uploaded_file:
-                    content = file.read().decode("utf-8")
-                    combined_code += "\n\n" + content if combined_code else content
-            
-            if not combined_code.strip():
-                st.error("No code content found.")
-                return
-            
-            # Detect format
-            router = IaCRouter(get_client())
-            detected_format, confidence = router.detect_format(combined_code)
-            st.session_state.detected_format = detected_format
-            st.session_state.confidence = confidence
-            
-            st.session_state.analysis_status = "running"
-            st.rerun()
-
-    # Analysis status and results
-    if st.session_state.analysis_status == "running" and uploaded_file:
-        with st.spinner("🔬 Running parallel security analysis..."):
-            import time
-            time.sleep(1)  # Simulate initial loading
-            
-            client = get_client()
-            if API_KEY and not API_KEY.startswith("your-"):
-                results, report = run_parallel_analysis(
-                    client, 
-                    combined_code if 'combined_code' in locals() else code_input,
-                    st.session_state.detected_format
-                )
-                st.session_state.analysis_results = results
-                st.session_state.report = report
-                st.session_state.analysis_status = "completed"
-            else:
-                # Demo mode
-                st.session_state.analysis_results = [
-                    WorkerResult(
-                        worker_name="Demo Mode - Secrets Scanner",
-                        findings=[AuditFinding(
-                            domain="secrets",
-                            severity="high",
-                            title="Potential Secret in Code",
-                            description="Demo mode: Hardcoded credentials detected",
-                            remediation="Use environment variables or secrets manager"
-                        )],
-                        status="demo",
-                    )
-                ]
-                st.session_state.report = f"## Demo Mode Report\n\nDetected format: {st.session_state.detected_format.value}"
-                st.session_state.analysis_status = "completed"
-            
-            st.rerun()
-
-    # Display results
-    if st.session_state.analysis_status == "completed" and st.session_state.analysis_results:
-        st.divider()
-        st.subheader("📊 Security Analysis Results")
-        
-        # Format badge
-        confidence_val = st.session_state.confidence if st.session_state.confidence is not None else 0.0
-        format_label = f"{st.session_state.detected_format.value.title()} ({confidence_val:.0%})"
-        st.markdown(f"**Detected Format:** {format_label}")
-        
-        # Progress and results
-        results = st.session_state.analysis_results
-        
-        # Severity summary
-        all_findings = []
-        for r in results:
-            all_findings.extend(r.findings)
-        
-        severity_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
-        for f in all_findings:
-            if f.severity in severity_counts:
-                severity_counts[f.severity] += 1
-        
-        col_c, col_h, col_m, col_l = st.columns(4)
-        
-        with col_c:
-            with st.container():
-                st.markdown(f'<div style="background: linear-gradient(135deg, #ef4444, #dc2626); color: white; padding: 0.75rem; border-radius: 0.5rem; text-align: center; font-weight: bold;">{severity_counts["critical"]}</div>', unsafe_allow_html=True)
-                st.caption("Critical")
-        
-        with col_h:
-            with st.container():
-                st.markdown(f'<div style="background: linear-gradient(135deg, #f97316, #ea580c); color: white; padding: 0.75rem; border-radius: 0.5rem; text-align: center; font-weight: bold;">{severity_counts["high"]}</div>', unsafe_allow_html=True)
-                st.caption("High")
-        
-        with col_m:
-            with st.container():
-                st.markdown(f'<div style="background: linear-gradient(135deg, #eab308, #ca8a04); color: white; padding: 0.75rem; border-radius: 0.5rem; text-align: center; font-weight: bold;">{severity_counts["medium"]}</div>', unsafe_allow_html=True)
-                st.caption("Medium")
-        
-        with col_l:
-            with st.container():
-                st.markdown(f'<div style="background: linear-gradient(135deg, #22c55e, #16a34a); color: white; padding: 0.75rem; border-radius: 0.5rem; text-align: center; font-weight: bold;">{severity_counts["low"]}</div>', unsafe_allow_html=True)
-                st.caption("Low")
-        
-        # Worker results
-        st.markdown("### 🧠 Worker Agent Results")
-        for result in results:
-            status_icon = "✅" if result.status == "completed" else "⚡"
-            st.write(f"{status_icon} {result.worker_name} ({result.execution_time:.2f}s)")
-        
-        # Detailed findings
-        st.markdown("### 📋 Detailed Findings")
-        
-        # Group by domain
-        domain_findings = {}
-        for f in all_findings:
-            if f.domain not in domain_findings:
-                domain_findings[f.domain] = []
-            domain_findings[f.domain].append(f)
-        
-        for domain, findings in domain_findings.items():
-            with st.expander(f"**{domain.title()}** ({len(findings)} findings)", expanded=True):
-                for f in findings[:20]:  # Limit per domain
-                    st.markdown(f"""
-                    <div style="background-color: #1E293B; padding: 1rem; margin: 0.5rem 0; border-radius: 0.5rem; border-left: 4px solid {COLORS.get(f.severity, '#64748B')}">
-                        <strong>{render_severity_badge(f.severity)} {f.title}</strong>
-                        <p style="color: #94A3B8; margin: 0.5rem 0;">{f.description}</p>
-                        {f'<pre style="background: #0F172A; padding: 0.5rem; border-radius: 0.25rem; color: #FCD34D;">{f.code_snippet}</pre>' if f.code_snippet else ''}
-                        {f'<p style="margin: 0.5rem 0;"><strong>Remediation:</strong> {f.remediation}</p>' if f.remediation else ''}
-                    </div>
-                    """, unsafe_allow_html=True)
-        
-        # Full report
-        st.markdown("---")
-        with st.expander("📄 Full Audit Report (Markdown)", expanded=False):
-            st.download_button(
-                label="📥 Download Report",
-                data=st.session_state.report,
-                file_name=f"security_audit_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md",
-                mime="text/markdown",
-                use_container_width=True,
-            )
-            st.markdown(st.session_state.report)
-
-    # Build Artifacts Section
-    st.markdown("---")
-    st.subheader("📦 Build Artifacts")
-    
-    build_artifacts = get_build_artifacts()
-    if build_artifacts:
-        # Group by build number
-        build_groups = {}
-        for artifact in build_artifacts:
-            if artifact.build_number not in build_groups:
-                build_groups[artifact.build_number] = []
-            build_groups[artifact.build_number].append(artifact)
-        
-        for build_num, artifacts in sorted(build_groups.items(), reverse=False):
-            with st.expander(f"Build #{build_num} • {len(artifacts)} artifact(s)", expanded=False):
-                for artifact in artifacts:
-                    col1, col2 = st.columns([3, 1])
-                    with col1:
-                        st.markdown(f"**{artifact.name}**")
-                        st.caption(f"File: {artifact.file_name}")
-                        st.caption(f"Created: {artifact.created_at}")
-                    with col2:
-                        st.download_button(
-                            label="Download",
-                            data=get_artifact_data(artifact),
-                            file_name=artifact.file_name,
-                            mime="application/octet-stream",
-                            key=f"download_{build_num}_{artifact.file_name}",
-                            use_container_width=True
-                        )
     else:
-        st.info("No build artifacts available. Run a build to generate artifacts.")
+        mode = "demo"
+        results, report = run_demo_analysis(code, detected_format)
 
-    # Footer
-    st.markdown("---")
-    st.markdown(
-        """<div style="text-align: center; color: #64748B; font-size: 0.85rem;">
-            <p>'🔐 IaC Security Audit Pipeline • Multi-Agent AI System'</p>
-            <p>'Analyzes Terraform, CloudFormation, and Kubernetes configurations'</p>
-        </div>""", unsafe_allow_html=True)
+    all_findings: List[AuditFinding] = []
+    for res in results:
+        all_findings.extend(res.findings)
+
+    supervisor = SupervisorAgent(client)
+    summary = supervisor._create_summary(all_findings)
+
+    return {
+        "mode": mode,
+        "detected_format": detected_format.value,
+        "confidence": round(confidence, 4),
+        "summary": summary,
+        "workers": [r.to_dict() for r in results],
+        "findings": [f.to_dict() for f in all_findings],
+        "report": report,
+    }
+
+
+@app.get("/api/artifacts")
+def list_artifacts() -> List[Dict]:
+    """List simulated CI/CD build artifacts."""
+    return [artifact.to_dict() for artifact in get_build_artifacts()]
+
+
+@app.get("/api/artifacts/{build_number}/{file_name}")
+def download_artifact(build_number: int, file_name: str) -> Response:
+    """Download a specific simulated build artifact."""
+    for artifact in get_build_artifacts():
+        if artifact.build_number == build_number and artifact.file_name == file_name:
+            data = get_artifact_data(artifact)
+            return Response(
+                content=data,
+                media_type="application/octet-stream",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{artifact.file_name}"'
+                },
+            )
+    raise HTTPException(status_code=404, detail="Build artifact not found.")
 
 
 if __name__ == "__main__":
-    main()
+    import uvicorn
+
+    uvicorn.run(
+        "app:app",
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "8000")),
+        reload=True,
+    )

@@ -411,5 +411,97 @@ class TestBuildArtifactsFunctions:
         assert "2024-01-14 14:22:00" in data_str
 
 
+class TestFastAPIApp:
+    """Tests for the FastAPI Vercel entrypoint and endpoints."""
+
+    def test_top_level_app_export(self):
+        """Test that app.py exports a top-level FastAPI instance named app."""
+        from fastapi import FastAPI
+        import app as app_module
+
+        assert hasattr(app_module, "app")
+        assert isinstance(app_module.app, FastAPI)
+
+    def test_index_returns_html(self):
+        """Test that GET / renders the web UI."""
+        from fastapi.testclient import TestClient
+        from app import app
+
+        client = TestClient(app)
+        response = client.get("/")
+
+        assert response.status_code == 200
+        assert "text/html" in response.headers["content-type"]
+        assert "IaC Security Audit Pipeline" in response.text
+
+    def test_health_endpoint(self, monkeypatch):
+        """Test GET /api/health reports status and mode."""
+        from fastapi.testclient import TestClient
+        from app import app
+
+        monkeypatch.setenv("OPENAI_API_KEY", "")
+        client = TestClient(app)
+        response = client.get("/api/health")
+
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["status"] == "ok"
+        assert payload["mode"] == "demo"
+
+    def test_audit_empty_code_returns_400(self):
+        """Test POST /api/audit rejects empty or whitespace-only code."""
+        from fastapi.testclient import TestClient
+        from app import app
+
+        client = TestClient(app)
+        response = client.post("/api/audit", json={"code": "   "})
+
+        assert response.status_code == 400
+
+    def test_audit_demo_mode_formats(self, monkeypatch):
+        """Test POST /api/audit in demo mode for Terraform, CloudFormation, and Kubernetes."""
+        from fastapi.testclient import TestClient
+        from app import app
+
+        monkeypatch.setenv("OPENAI_API_KEY", "")
+        client = TestClient(app)
+
+        samples = {
+            "terraform": 'resource "aws_s3_bucket" "b" {\n  bucket = "x"\n}\ncidr_blocks = ["0.0.0.0/0"]',
+            "cloudformation": "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  MySG:\n    Type: AWS::EC2::SecurityGroup",
+            "kubernetes": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: demo\nspec:\n  privileged: true",
+        }
+
+        for expected_format, sample_code in samples.items():
+            response = client.post("/api/audit", json={"code": sample_code})
+            assert response.status_code == 200
+            data = response.json()
+            assert data["mode"] == "demo"
+            assert data["detected_format"] == expected_format
+            assert isinstance(data["findings"], list) and len(data["findings"]) >= 1
+            assert isinstance(data["workers"], list) and len(data["workers"]) >= 1
+            assert "total_findings" in data["summary"]
+            assert isinstance(data["report"], str) and len(data["report"]) > 0
+
+    def test_artifacts_endpoints(self):
+        """Test listing and downloading simulated build artifacts."""
+        from fastapi.testclient import TestClient
+        from app import app
+
+        client = TestClient(app)
+        list_res = client.get("/api/artifacts")
+        assert list_res.status_code == 200
+        artifacts = list_res.json()
+        assert len(artifacts) == 5
+
+        dl_res = client.get("/api/artifacts/15/Automated-Cloud-Architecture-Setup.exe")
+        assert dl_res.status_code == 200
+        assert "attachment" in dl_res.headers.get("content-disposition", "")
+        assert b"Build #15 Artifact" in dl_res.content
+
+        missing_res = client.get("/api/artifacts/999/nonexistent.exe")
+        assert missing_res.status_code == 404
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

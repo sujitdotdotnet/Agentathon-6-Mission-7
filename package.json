@@ -4,10 +4,11 @@
   "description": "Multi-Agent AI System for Automated Cloud Architecture & Infrastructure-as-Code (IaC) Security Auditing",
   "private": true,
   "scripts": {
-    "dev": "streamlit run app.py",
-    "build": "echo 'Streamlit app - use npm run dev to start'",
+    "dev": "uvicorn app:app --reload",
+    "start": "uvicorn app:app --host 0.0.0.0 --port 8000",
+    "build": "echo 'FastAPI app - ready for Vercel Python deployment'",
     "test": "python -m pytest test_app.py -v",
-    "lint": "echo 'No linting configured for Streamlit app'"
+    "lint": "echo 'No linting configured'"
   },
   "keywords": [
     "security",
