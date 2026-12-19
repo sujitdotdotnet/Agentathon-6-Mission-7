@@ -15,6 +15,13 @@ from openai import OpenAI
 from pydantic import BaseModel
 
 from ui import INDEX_HTML
+from secagents_a2a import (
+    SecAgentsA2AError,
+    a2a_findings_to_audit_dicts,
+    discover_agent_card,
+    is_secagents_configured,
+    send_a2a_assessment,
+)
 
 # Load environment
 load_dotenv()
@@ -158,6 +165,14 @@ class BuildArtifact:
 class AuditRequest(BaseModel):
     code: str
     provider: Optional[str] = None
+    include_secagents: bool = False
+
+
+class A2AAuditRequest(BaseModel):
+    code: Optional[str] = None
+    repo_url: Optional[str] = None
+    filename: Optional[str] = None
+    demo_mode: bool = False
 
 
 def get_build_artifacts() -> List[BuildArtifact]:
@@ -961,7 +976,20 @@ def health_check() -> Dict:
         "mode": "live" if is_live_mode() else "demo",
         "default_provider": default_provider,
         "model": _get_model_name(default_provider),
+        "secagents_a2a_configured": is_secagents_configured(),
     }
+
+
+@app.get("/api/a2a/card")
+def get_a2a_agent_card() -> Dict:
+    """Discover the SecAgents A2A v1.0 Agent Card from /.well-known/agent-card.json."""
+    try:
+        return discover_agent_card()
+    except SecAgentsA2AError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to discover SecAgents A2A Agent Card: {exc}",
+        ) from exc
 
 
 @app.post("/api/audit")
@@ -991,6 +1019,79 @@ def run_audit(request: AuditRequest) -> Dict:
         mode = "demo"
         results, report = run_demo_analysis(code, detected_format)
 
+    secagents_meta: Optional[Dict] = None
+    if request.include_secagents:
+        if not is_secagents_configured():
+            secagents_meta = {
+                "status": "skipped",
+                "reason": "SECAGENTS_API_KEY is not configured",
+            }
+            report = (
+                f"{report}\n\n---\n\n"
+                "> **SecAgents A2A:** Skipped because `SECAGENTS_API_KEY` is not configured.\n"
+            )
+        else:
+            start_time = time.perf_counter()
+            try:
+                a2a_res = send_a2a_assessment(
+                    code=code,
+                    filename=f"input.{detected_format.value}",
+                    timeout=120.0,
+                    max_attempts=2,
+                    retry_base_delay=5.0,
+                )
+                elapsed = time.perf_counter() - start_time
+                a2a_summary = a2a_res.get("summary", {})
+                a2a_finding_dicts = a2a_findings_to_audit_dicts(
+                    a2a_summary,
+                    a2a_res.get("structured_data"),
+                )
+                a2a_findings = [
+                    AuditFinding(
+                        domain=item["domain"],
+                        severity=item["severity"],
+                        title=item["title"],
+                        description=item["description"],
+                        line_number=item.get("line_number"),
+                        code_snippet=item.get("code_snippet"),
+                        remediation=item.get("remediation"),
+                        cis_reference=item.get("cis_reference"),
+                    )
+                    for item in a2a_finding_dicts
+                ]
+                results.append(
+                    WorkerResult(
+                        worker_name="SecAgents A2A Agent",
+                        findings=a2a_findings,
+                        status="completed",
+                        execution_time=elapsed,
+                    )
+                )
+                a2a_md = str(a2a_res.get("markdown") or "").strip()
+                if a2a_md:
+                    report = f"{report}\n\n---\n\n## SecAgents A2A Deep Assessment\n\n{a2a_md}\n"
+                secagents_meta = {
+                    "status": "completed",
+                    "protocol": a2a_res.get("protocol", "a2a-1.0"),
+                    "task_id": a2a_res.get("task_id", ""),
+                    "overall_risk": a2a_summary.get("overall_risk", "UNKNOWN"),
+                    "summary": a2a_summary,
+                }
+            except Exception as exc:
+                elapsed = time.perf_counter() - start_time
+                results.append(
+                    WorkerResult(
+                        worker_name="SecAgents A2A Agent",
+                        findings=[],
+                        status="failed",
+                        execution_time=elapsed,
+                    )
+                )
+                secagents_meta = {
+                    "status": "error",
+                    "error": str(exc),
+                }
+
     all_findings: List[AuditFinding] = []
     for res in results:
         all_findings.extend(res.findings)
@@ -998,7 +1099,7 @@ def run_audit(request: AuditRequest) -> Dict:
     supervisor = SupervisorAgent(client)
     summary = supervisor._create_summary(all_findings)
 
-    return {
+    response_payload: Dict = {
         "mode": mode,
         "detected_format": detected_format.value,
         "confidence": round(confidence, 4),
@@ -1006,6 +1107,57 @@ def run_audit(request: AuditRequest) -> Dict:
         "workers": [r.to_dict() for r in results],
         "findings": [f.to_dict() for f in all_findings],
         "report": report,
+    }
+    if secagents_meta is not None:
+        response_payload["secagents_a2a"] = secagents_meta
+    return response_payload
+
+
+@app.post("/api/audit/a2a")
+def run_a2a_audit(request: A2AAuditRequest) -> Dict:
+    """Run a standalone security assessment via the SecAgents A2A v1.0 protocol."""
+    has_code = bool(request.code and request.code.strip())
+    has_repo = bool(request.repo_url and request.repo_url.strip())
+    if not (has_code or has_repo or request.demo_mode):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide non-empty 'code', 'repo_url', or set 'demo_mode': true.",
+        )
+
+    if not is_secagents_configured():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "SecAgents A2A is not configured. Set SECAGENTS_API_KEY in your environment "
+                "or deployment secrets to enable /api/audit/a2a."
+            ),
+        )
+
+    try:
+        a2a_res = send_a2a_assessment(
+            code=request.code or "",
+            repo_url=request.repo_url or "",
+            filename=request.filename,
+            demo_mode=request.demo_mode,
+            timeout=180.0,
+            max_attempts=2,
+            retry_base_delay=5.0,
+        )
+    except SecAgentsA2AError as exc:
+        status_code = 401 if exc.status_code == 401 else 502
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
+    summary = a2a_res.get("summary", {})
+    findings = a2a_findings_to_audit_dicts(summary, a2a_res.get("structured_data"))
+    return {
+        "protocol": a2a_res.get("protocol", "a2a-1.0"),
+        "agent": a2a_res.get("agent", {}),
+        "task_id": a2a_res.get("task_id", ""),
+        "state": a2a_res.get("state", "TASK_STATE_COMPLETED"),
+        "summary": summary,
+        "findings": findings,
+        "report": a2a_res.get("markdown", ""),
+        "structured_data": a2a_res.get("structured_data"),
     }
 
 

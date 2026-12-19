@@ -600,6 +600,12 @@ INDEX_HTML = """<!DOCTYPE html>
           ⚠️ <code>OPENAI_API_KEY</code> is not configured on the server. Running in deterministic <strong>Demo Mode</strong>.
         </div>
 
+        <label class="radio-option" style="margin-top: 0.75rem;">
+          <input type="checkbox" id="includeSecAgents" />
+          <span>Include SecAgents A2A Deep Scan</span>
+        </label>
+        <div id="a2aHint" class="hint-box" style="display: none; margin-top: 0.5rem;"></div>
+
         <button id="auditBtn" type="button" class="btn-primary">🔍 Start Security Audit</button>
         <div id="errorBanner" class="error-banner" role="alert"></div>
       </aside>
@@ -846,6 +852,19 @@ spec:
           r.disabled = data.mode !== "live";
           r.closest(".radio-option").classList.toggle("disabled", data.mode !== "live");
         });
+
+        const a2aHint = document.getElementById("a2aHint");
+        const a2aCheckbox = document.getElementById("includeSecAgents");
+        if (a2aHint && a2aCheckbox) {
+          a2aHint.style.display = "block";
+          if (data.secagents_a2a_configured) {
+            a2aHint.innerHTML = "✅ <code>SECAGENTS_API_KEY</code> detected — A2A v1.0 deep scan is ready.";
+            a2aCheckbox.disabled = false;
+          } else {
+            a2aHint.innerHTML = "ℹ️ Set <code>SECAGENTS_API_KEY</code> on the server to enable SecAgents A2A v1.0 deep scans.";
+            a2aCheckbox.disabled = false;
+          }
+        }
       } catch (err) {
         document.getElementById("modeText").textContent = "Status unavailable";
       }
@@ -984,15 +1003,22 @@ spec:
       }
 
       const provider = document.querySelector('input[name="provider"]:checked')?.value || "openrouter";
+      const includeSecAgents = document.getElementById("includeSecAgents")?.checked || false;
       const btn = document.getElementById("auditBtn");
       btn.disabled = true;
-      btn.textContent = "🔬 Running parallel security analysis...";
+      btn.textContent = includeSecAgents
+        ? "🔬 Running IaC + SecAgents A2A analysis..."
+        : "🔬 Running parallel security analysis...";
 
       try {
         const res = await fetch("/api/audit", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code: combinedCode, provider }),
+          body: JSON.stringify({
+            code: combinedCode,
+            provider,
+            include_secagents: includeSecAgents,
+          }),
         });
         const payload = await res.json();
         if (!res.ok) {

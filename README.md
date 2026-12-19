@@ -205,6 +205,65 @@ MIT License
 
 ---
 
+## 🤝 SecAgents A2A v1.0 Integration (GitHub Workflow & FastAPI)
+
+This repository integrates with **SecAgents** purely over the **A2A v1.0 (Agent2Agent)** JSON-RPC 2.0 protocol (`httpx` only — no `mcp` package required):
+
+- **Discovery:** `GET https://secagents-mcp.onrender.com/.well-known/agent-card.json` (public)
+- **Execution:** `POST https://secagents-mcp.onrender.com/a2a` (`SendMessage` / `GetTask`, requires `Authorization: Bearer <SECAGENTS_API_KEY>`)
+
+### 1. Automated GitHub Actions Workflow
+
+Every push and pull request targeting `main` runs `.github/workflows/secagents-a2a-scan.yml` via `scripts/run_secagents_a2a.py`, publishing:
+
+- Full Markdown report in the **Actions Job Summary**
+- Pull request summary comment (updated in place via `<!-- secagents-a2a-report -->`)
+- Downloadable **`secagents-a2a-reports-<sha>`** artifact containing **all 6 report formats** generated locally without MCP:
+  `MD`, `JSON`, `PPTX` (`python-pptx`), `DOCX` (`python-docx`), `XLSX` (`openpyxl`), and `PDF` (`reportlab`)
+
+#### One-time setup
+
+1. Add the required bearer token secret:
+
+   ```powershell
+   gh secret set SECAGENTS_API_KEY --repo sujitdotdotnet/Agentathon-6-Mission-7
+   ```
+
+2. *(Optional)* Add Jira and Slack secrets for post-approval automation (`scripts/post_approval_notify.py`):
+
+   ```powershell
+   gh secret set JIRA_BASE_URL --repo sujitdotdotnet/Agentathon-6-Mission-7
+   gh secret set JIRA_EMAIL --repo sujitdotdotnet/Agentathon-6-Mission-7
+   gh secret set JIRA_API_TOKEN --repo sujitdotdotnet/Agentathon-6-Mission-7
+   gh secret set JIRA_PROJECT_KEY --repo sujitdotdotnet/Agentathon-6-Mission-7
+   gh secret set SLACK_WEBHOOK_URL --repo sujitdotdotnet/Agentathon-6-Mission-7
+   ```
+
+3. *(Optional)* Configure Actions variables (**Settings → Secrets and variables → Actions → Variables**):
+   - `SECAGENTS_GATE_MODE`: `human-approval` (default), `report-only`, or `strict-fail`
+   - `SECAGENTS_APPROVE_ALL_FINDINGS`: `true` to pause at the approval gate even for `LOW`/`MEDIUM` runs
+   - `SECAGENTS_A2A_BASE_URL`: defaults to `https://secagents-mcp.onrender.com`
+   - `SECAGENTS_AUTH_HEADER`: defaults to `Authorization`
+   - `SECAGENTS_AUTH_PREFIX`: defaults to `Bearer ` for `Authorization` (`none` for raw token)
+   - `JIRA_ISSUE_TYPE`: defaults to `Bug`
+
+#### Gate Modes
+
+- **`human-approval` (default):** Pauses on the `security-approval` GitHub Environment when `CRITICAL`/`HIGH` findings (or `require_approval_always`) occur. Approving marks the check **PASS**, opens a Jira ticket, and sends a Slack notification.
+- **`report-only`:** Publishes all 6 reports and summaries without failing or pausing.
+- **`strict-fail`:** Fails the check when `CRITICAL`/`HIGH` findings are detected.
+
+### 2. FastAPI Runtime A2A Endpoints
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /api/health` | Now includes `secagents_a2a_configured` (`true`/`false`) |
+| `GET /api/a2a/card` | Discovers and returns the live SecAgents A2A v1.0 Agent Card |
+| `POST /api/audit` | Accepts optional `include_secagents: true` to merge SecAgents A2A findings as an extra worker (gracefully skips when `SECAGENTS_API_KEY` is unset) |
+| `POST /api/audit/a2a` | Runs a standalone SecAgents A2A assessment for `code`, `repo_url`, or `demo_mode: true` |
+
+---
+
 ## 🙏 Support
 
 For issues and feature requests, please open a GitHub issue.
